@@ -123,6 +123,7 @@ for db in "${DATABASES[@]}"; do
         --routines \
         --triggers \
         --events \
+        --no-tablespaces \
         --databases "${db}" \
         --add-drop-database \
         | gzip -c > "${DUMP_FILE}"; then
