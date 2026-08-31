@@ -1,0 +1,31 @@
+# ==============================================================================
+# Mano MySQL Backup System - Git Ignore Rules
+# ==============================================================================
+
+# Credentials and sensitive configurations (CRITICAL: Do NOT commit live configs)
+config/backup.conf
+.env
+.env.*
+*.pem
+*.key
+
+# Temporary SQL dumps (uncompressed staging files)
+tmp/
+*.tmp
+*.sql
+!backups/**/*.sql.gz
+!backups/**/*.tar.gz
+
+# Logs
+logs/
+*.log
+
+# OS & Editor specific files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

@@ -1,0 +1,51 @@
+# ==============================================================================
+# Mano MySQL Backup Configuration Template
+# ==============================================================================
+# Instructions:
+# 1. Copy this file to config/backup.conf:
+#    cp config/backup.conf.example config/backup.conf
+# 2. Set strict permissions:
+#    chmod 600 config/backup.conf
+# 3. Fill in your actual database credentials, Git settings, and S3 parameters.
+# ==============================================================================
+
+# --- Database Connection Settings ---
+DB_USER="dev_admin"
+DB_PASS="YOUR_DB_PASSWORD"
+DB_HOST="127.0.0.1"
+DB_PORT="3306"
+
+# List of databases to backup (space-separated)
+DATABASES=(
+    "MANO_Website_db"
+    "Attendance_DB"
+    "RazorPayments_db"
+    "MANO-ERP"
+)
+
+# --- Storage & Retention Settings ---
+# Backups are stored in this repository's 'backups' directory by default
+BACKUP_DIR="${REPO_ROOT}/backups"
+
+# Rolling retention: Number of days to keep local/in-repo backup snapshots
+RETENTION_DAYS=7
+
+# --- Git Remote Push Settings (GitHub Synchronization) ---
+# Set to true to automatically commit and git push backups to GitHub from EC2/server
+GIT_PUSH_BACKUP=true
+GIT_REMOTE="origin"
+GIT_BRANCH="main"
+
+# --- Amazon S3 Off-Site Storage Settings ---
+# Set to true if you also want offsite backup to Amazon S3
+S3_ENABLED=false
+S3_BUCKET="mano-db-backups"
+S3_REGION="us-east-1"
+S3_PREFIX="daily"
+
+# Optional AWS CLI profile or custom credentials (leave empty to use default EC2 IAM role or ~/.aws/credentials)
+AWS_PROFILE=""
+
+# --- Logging & Alerts ---
+LOG_DIR="${REPO_ROOT}/logs"
+LOG_FILE="${LOG_DIR}/backup.log"
