@@ -1,4 +1,4 @@
-# Mano MySQL Backup, Git Sync & Disaster Recovery System (`mano-db-backups`)
+# Mano MySQL Backup, Git Sync & Disaster Recovery System (`MANO-DB-Backups`)
 
 Automated daily multi-database backups for the Mano ecosystem with **in-repository snapshot storage**, **automated GitHub synchronization**, **Amazon S3 off-site sync**, a **7-day rolling retention policy**, and **1-command total disaster recovery**.
 
@@ -42,7 +42,7 @@ flowchart TD
 ## 📂 Repository Structure
 
 ```
-mano-db-backups/
+MANO-DB-Backups/
 ├── .gitignore                 # Excludes raw .sql, logs, and live backup.conf
 ├── README.md                  # Operational runbook
 ├── backups/                   # Tracked in Git
@@ -130,10 +130,10 @@ To run the backup and GitHub push automatically every midnight (**00:00 / 12:00 
    ```bash
    crontab -e
    ```
-2. Add the following line (adjust path to your repository location on EC2, e.g. `/var/www/mano-db-backups`):
+2. Add the following line (adjust path to your repository location on EC2, e.g. `/var/www/MANO-DB-Backups`):
    ```cron
    # Daily Mano MySQL Backup & GitHub Sync at 00:00 (Midnight)
-   0 0 * * * cd /var/www/mano-db-backups && ./scripts/backup.sh >> logs/cron.log 2>&1
+   0 0 * * * cd /var/www/MANO-DB-Backups && ./scripts/backup.sh >> logs/cron.log 2>&1
    ```
 
 ---
@@ -144,8 +144,8 @@ To run the backup and GitHub push automatically every midnight (**00:00 / 12:00 
 If the server or MySQL database is wiped clean:
 1. Clone this repository on the new server or run `git pull`:
    ```bash
-   git clone <repo_url> mano-db-backups
-   cd mano-db-backups
+   git clone <repo_url> MANO-DB-Backups
+   cd MANO-DB-Backups
    ```
 2. Setup `config/backup.conf` with the new MySQL root/admin credentials.
 3. Run 1-command total restore:
