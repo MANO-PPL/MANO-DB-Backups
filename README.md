@@ -1,6 +1,6 @@
-# Mano MySQL Backup, Git Sync & Disaster Recovery System (`MANO-DB-Backups`)
+# Mano MySQL Backup, Local Retention & Amazon S3 Disaster Recovery (`MANO-DB-Backups`)
 
-Automated daily multi-database backups for the Mano ecosystem with **in-repository snapshot storage**, **automated GitHub synchronization**, **Amazon S3 off-site sync**, a **7-day rolling retention policy**, and **1-command total disaster recovery**.
+Automated daily multi-database backups for the Mano ecosystem with **7-day local rolling retention**, **Amazon S3 off-site synchronization**, and **1-command total disaster recovery**.
 
 ---
 
@@ -8,9 +8,9 @@ Automated daily multi-database backups for the Mano ecosystem with **in-reposito
 1. [Architecture Overview](#-architecture-overview)
 2. [Repository Structure](#-repository-structure)
 3. [Quick Start & Initial Setup](#-quick-start--initial-setup)
-4. [Automated Daily Backup & GitHub Sync](#-automated-daily-backup--github-sync)
+4. [Automated Daily Backup & S3 Sync](#-automated-daily-backup--s3-sync)
 5. [Disaster Recovery Runbook](#-disaster-recovery-runbook)
-6. [Amazon S3 Off-site Backup](#-amazon-s3-off-site-backup)
+6. [Amazon S3 Off-site Backup & Download](#-amazon-s3-off-site-backup--download)
 7. [Diagnostics & Health Check](#-diagnostics--health-check)
 
 ---
@@ -24,16 +24,15 @@ flowchart TD
         B --> C[mysqldump with --single-transaction --routines --triggers --databases]
         C --> D[Dumps: MANO_Website_db, Attendance_DB, RazorPayments_db, MANO-ERP]
         D --> E[Package into backups/snapshots/mano_db_snapshot_YYYY-MM-DD.tar.gz]
-        E --> F[Prune backups older than 7 days]
-        E --> G[git commit & git push to GitHub origin/main]
-        E --> H[aws s3 cp to s3://mano-db-backups/daily/]
+        E --> F[Prune local snapshots older than 7 days]
+        E --> G[Upload to Amazon S3: s3://mano-db-backups/daily/]
     end
 
     subgraph Disaster Recovery [Corrupted / Clean EC2 Instance]
-        I[New EC2 / Local Server] --> J[git clone <repo_url>]
-        J --> K[./scripts/restore.sh latest --force]
-        K --> L[All 4 Databases, Schemas & Tables Fully Restored]
-        L --> M[Website, Attendance & ERP Back Online]
+        H[New EC2 / Local Server] --> I[Download snapshot from S3 or pull latest local]
+        I --> J[./scripts/restore.sh latest --force]
+        J --> K[All 4 Databases, Schemas & Tables Fully Restored]
+        K --> L[Website, Attendance & ERP Back Online]
     end
 ```
 

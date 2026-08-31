@@ -30,21 +30,20 @@ BACKUP_DIR="${REPO_ROOT}/backups"
 # Rolling retention: Number of days to keep local/in-repo backup snapshots
 RETENTION_DAYS=7
 
-# --- Git Remote Push Settings (GitHub Synchronization) ---
-# Set to true to automatically commit and git push backups to GitHub from EC2/server
-GIT_PUSH_BACKUP=true
-GIT_REMOTE="origin"
-GIT_BRANCH="main"
-
 # --- Amazon S3 Off-Site Storage Settings ---
-# Set to true if you also want offsite backup to Amazon S3
-S3_ENABLED=false
+# Automatically sync daily backup snapshots to Amazon S3
+S3_ENABLED=true
 S3_BUCKET="mano-db-backups"
 S3_REGION="us-east-1"
 S3_PREFIX="daily"
 
-# Optional AWS CLI profile or custom credentials (leave empty to use default EC2 IAM role or ~/.aws/credentials)
+# Optional AWS CLI profile (leave empty to use default EC2 IAM role or ~/.aws/credentials)
 AWS_PROFILE=""
+
+# --- Optional Git Remote Push (Disabled by default) ---
+GIT_PUSH_BACKUP=false
+GIT_REMOTE="origin"
+GIT_BRANCH="main"
 
 # --- Logging & Alerts ---
 LOG_DIR="${REPO_ROOT}/logs"

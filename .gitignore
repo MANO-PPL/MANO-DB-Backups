@@ -9,12 +9,14 @@ config/backup.conf
 *.pem
 *.key
 
-# Temporary SQL dumps (uncompressed staging files)
+# Backup Archives & Temporary SQL dumps (Stored locally on EC2 & synced to S3)
+backups/
 tmp/
 *.tmp
 *.sql
-!backups/**/*.sql.gz
-!backups/**/*.tar.gz
+*.sql.gz
+*.tar.gz
+*.dump
 
 # Logs
 logs/
