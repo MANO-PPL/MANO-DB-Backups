@@ -20,10 +20,20 @@ fi
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
 
+# Pass the MySQL password through a private temporary options file instead of
+# the command line, where other users on the server could see it with `ps`.
+MYSQL_CNF="$(mktemp)"
+chmod 600 "${MYSQL_CNF}"
+trap 'rm -f "${MYSQL_CNF}"' EXIT
+_escaped_pass="${DB_PASS//\\/\\\\}"
+_escaped_pass="${_escaped_pass//\"/\\\"}"
+printf '[client]\npassword="%s"\n' "${_escaped_pass}" > "${MYSQL_CNF}"
+unset _escaped_pass
+
 BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
 S3_BUCKET="${S3_BUCKET:-mano-db-backups}"
 S3_REGION="${S3_REGION:-us-east-1}"
-S3_PREFIX="${S3_PREFIX:-daily}"
+S3_PREFIX="${S3_PREFIX:-snapshots}"
 
 echo "================================================================"
 echo "🔍 Mano Backup System - Diagnostic & Health Check"
@@ -45,7 +55,7 @@ check_fail() {
 # 1. Check Required CLI Tools
 echo ""
 echo "--- 1. CLI Tools Availability ---"
-for cmd in bash mysql mysqldump gzip tar git; do
+for cmd in bash mysql mysqldump gzip tar flock; do
     if command -v "${cmd}" >/dev/null 2>&1; then
         check_pass "Command '${cmd}' is installed ($(command -v "${cmd}"))"
     else
@@ -56,11 +66,11 @@ done
 # 2. Check Database Connection & Target DBs
 echo ""
 echo "--- 2. Database Connectivity ---"
-if mysql --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" --password="${DB_PASS}" -e "SELECT 1;" >/dev/null 2>&1; then
+if mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" -e "SELECT 1;" >/dev/null 2>&1; then
     check_pass "Connected to MySQL server at ${DB_HOST}:${DB_PORT} as '${DB_USER}'"
     
     for db in "${DATABASES[@]}"; do
-        if mysql --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" --password="${DB_PASS}" -e "USE \`${db}\`;" >/dev/null 2>&1; then
+        if mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" -e "USE \`${db}\`;" >/dev/null 2>&1; then
             check_pass "Database '${db}' exists and is accessible"
         else
             check_fail "Database '${db}' NOT found or inaccessible on server"

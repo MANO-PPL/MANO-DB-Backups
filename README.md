@@ -1,40 +1,62 @@
-# Mano MySQL Backup, Local Retention & Amazon S3 Disaster Recovery (`MANO-DB-Backups`)
+# Mano MySQL Backups (`MANO-DB-Backups`)
 
-Automated daily multi-database backups for the Mano ecosystem with **7-day local rolling retention**, **Amazon S3 off-site synchronization**, and **1-command total disaster recovery**.
+Tiered MySQL backups for the Mano databases (`MANO_Website_db`, `Attendance_DB`, `RazorPayments_db`, `MANO-ERP`), run on India time, with a small local footprint on the server and off-site copies in Amazon S3. Restores always go into **new, parallel databases**; the live databases are never dropped or overwritten.
+
+This repository holds only the tooling: scripts, a config template, S3 lifecycle rules and this runbook. It holds no backup data. The cron job, the S3 bucket and its lifecycle rules, the IAM role and MySQL itself are set up on the server and in AWS.
 
 ---
 
 ## 📑 Table of Contents
-1. [Architecture Overview](#-architecture-overview)
-2. [Repository Structure](#-repository-structure)
-3. [Quick Start & Initial Setup](#-quick-start--initial-setup)
-4. [Automated Daily Backup & S3 Sync](#-automated-daily-backup--s3-sync)
-5. [Disaster Recovery Runbook](#-disaster-recovery-runbook)
-6. [Amazon S3 Off-site Backup & Download](#-amazon-s3-off-site-backup--download)
-7. [Diagnostics & Health Check](#-diagnostics--health-check)
+1. [How It Works](#-how-it-works)
+2. [Retention](#-retention)
+3. [Repository Structure](#-repository-structure)
+4. [Setup](#-setup)
+5. [Schedule (India Time)](#-schedule-india-time)
+6. [Restoring Data](#-restoring-data)
+7. [Downloading From S3](#-downloading-from-s3)
+8. [Diagnostics](#-diagnostics)
+9. [Security](#-security)
 
 ---
 
-## 🏗️ Architecture Overview
+## 🏗️ How It Works
 
 ```mermaid
 flowchart TD
-    subgraph Daily Automated Flow [Every Night @ 00:00 Midnight]
-        A[Cron Job: 0 0 * * *] --> B[scripts/backup.sh]
-        B --> C[mysqldump with --single-transaction --routines --triggers --databases]
-        C --> D[Dumps: MANO_Website_db, Attendance_DB, RazorPayments_db, MANO-ERP]
-        D --> E[Package into backups/snapshots/mano_db_snapshot_YYYY-MM-DD.tar.gz]
-        E --> F[Prune local snapshots older than 7 days]
-        E --> G[Upload to Amazon S3: s3://mano-db-backups/daily/]
-    end
-
-    subgraph Disaster Recovery [Corrupted / Clean EC2 Instance]
-        H[New EC2 / Local Server] --> I[Download snapshot from S3 or pull latest local]
-        I --> J[./scripts/restore.sh latest --force]
-        J --> K[All 4 Databases, Schemas & Tables Fully Restored]
-        K --> L[Website, Attendance & ERP Back Online]
-    end
+    A[Cron: every hour] --> B[scripts/backup.sh]
+    B --> C{India time?}
+    C -->|00:xx on Sunday| W[weekly]
+    C -->|00:xx other days| D[daily]
+    C -->|any other hour| H[hourly]
+    W --> X[mysqldump each DB, gzip, tar.gz snapshot]
+    D --> X
+    H --> X
+    X --> L[Server: backups/snapshots/hourly or daily]
+    X --> S[S3: snapshots/hourly, daily, weekly]
+    L --> P[Prune: hourly after 48h, daily after 7 days]
+    S --> R[S3 lifecycle: hourly 2 days, daily 14 days, weekly 180 days]
 ```
+
+Each run:
+1. Dumps every database with `mysqldump --single-transaction` (consistent, no table locks), including routines, triggers and events. Dumps contain no `DROP DATABASE`, `CREATE DATABASE` or `USE` statements.
+2. Packs the dumps into `mano_db_snapshot_<YYYY-MM-DD_HHMM>_<tier>.tar.gz` (time in IST) and copies each dump to `backups/latest/`.
+3. Uploads the snapshot to S3. A weekly snapshot is uploaded to both `daily/` and `weekly/`.
+4. Deletes expired local snapshots.
+5. Exits with an error if any database or upload failed, so cron and monitoring can notice.
+
+Overlapping runs are prevented with a lock: if a backup is still running when the next hour starts, the new run is skipped.
+
+---
+
+## 🗓️ Retention
+
+| Tier | Taken | On the server | In S3 |
+|---|---|---|---|
+| Hourly | Every hour except midnight | 48 hours | 2 days |
+| Daily | Midnight IST | 7 days | 14 days |
+| Weekly | Midnight IST on Sunday | Not kept | 180 days |
+
+Server retention is set in `config/backup.conf`. S3 retention is set by the bucket's lifecycle rules in `config/s3-lifecycle.json` (see Setup step 3). To keep weekly snapshots permanently, remove the `mano-db-weekly-180d` rule from that file before applying it.
 
 ---
 
@@ -42,157 +64,121 @@ flowchart TD
 
 ```
 MANO-DB-Backups/
-├── .gitignore                 # Excludes raw .sql, logs, and live backup.conf
-├── README.md                  # Operational runbook
-├── backups/                   # Tracked in Git
-│   ├── .gitkeep
-│   ├── latest/                # Latest individual .sql.gz dumps per database
-│   │   ├── MANO_Website_db.sql.gz
-│   │   ├── Attendance_DB.sql.gz
-│   │   ├── RazorPayments_db.sql.gz
-│   │   └── MANO-ERP.sql.gz
-│   └── snapshots/             # Daily full-archive snapshots (.tar.gz)
-│       └── mano_db_snapshot_YYYY-MM-DD_HHMMSS.tar.gz
+├── .gitattributes             # Forces LF line endings so the scripts run on Linux
+├── .gitignore                 # Excludes backups, logs and the live backup.conf
+├── README.md                  # This runbook
+├── backups/                   # Local only (gitignored)
+│   ├── latest/                # Newest .sql.gz dump per database
+│   ├── snapshots/hourly/      # Kept 48 hours
+│   ├── snapshots/daily/       # Kept 7 days
+│   └── downloads/             # Snapshots fetched from S3 for a restore (kept 7 days)
 ├── config/
 │   ├── backup.conf.example    # Configuration template (committed)
-│   └── backup.conf            # Live credentials (gitignored, chmod 600)
+│   ├── backup.conf            # Live credentials (gitignored, chmod 600)
+│   └── s3-lifecycle.json      # S3 retention rules
 └── scripts/
-    ├── backup.sh              # Main automated backup, retention, git push & S3 sync
-    ├── restore.sh             # 1-command total or single-DB restore script
-    ├── s3_download.sh         # Helper to download snapshots from Amazon S3
-    └── verify_backup.sh       # System & connectivity diagnostics
+    ├── backup.sh              # Tiered backup, S3 upload and local cleanup
+    ├── restore.sh             # Restore into new, parallel databases
+    ├── s3_download.sh         # List and download snapshots from S3
+    └── verify_backup.sh       # System and connectivity diagnostics
 ```
 
 ---
 
-## 🚀 Quick Start & Initial Setup
+## 🚀 Setup
 
-### 1. Configure Credentials & Paths
-Copy the configuration template to `config/backup.conf` and set read/write permissions for the current user only:
-
+### 1. Configure credentials
 ```bash
 cp config/backup.conf.example config/backup.conf
 chmod 600 config/backup.conf
 ```
+Fill in `DB_USER`, `DB_PASS` and the S3 settings. The MySQL user needs `SELECT`, `SHOW VIEW`, `TRIGGER`, `EVENT` and `LOCK TABLES` for backups, plus `CREATE` and `INSERT` (and the rest of the restored schema's needs) if the same user runs restores.
 
-Edit `config/backup.conf` with your actual MySQL database credentials and settings:
-```bash
-DB_USER="dev_admin"
-DB_PASS="6K33G24zPJean5Y"
-DB_HOST="127.0.0.1"
-DB_PORT="3306"
-
-# List of databases to backup
-DATABASES=(
-    "MANO_Website_db"
-    "Attendance_DB"
-    "RazorPayments_db"
-    "MANO-ERP"
-)
-
-# In-repo backup path & retention
-BACKUP_DIR="${REPO_ROOT}/backups"
-RETENTION_DAYS=7
-
-# Enable automatic git push to GitHub from EC2
-GIT_PUSH_BACKUP=true
-GIT_REMOTE="origin"
-GIT_BRANCH="main"
-```
-
-### 2. Verify System Health
-Run the diagnostic script to ensure database reachability and CLI tool requirements:
+### 2. Check the system
 ```bash
 ./scripts/verify_backup.sh
 ```
 
----
-
-## ⏰ Automated Daily Backup & GitHub Sync
-
-### Manual Run
-Run a backup snapshot manually at any time:
+### 3. Apply the S3 retention rules (once)
 ```bash
-./scripts/backup.sh
+aws s3api put-bucket-lifecycle-configuration \
+    --bucket mano-db-backups \
+    --lifecycle-configuration file://config/s3-lifecycle.json
 ```
-
-To skip git push or S3 sync during a manual run:
-```bash
-./scripts/backup.sh --no-git
-./scripts/backup.sh --no-s3
-```
-
-### Automated Midnight Cron Job (EC2 / Server)
-To run the backup and GitHub push automatically every midnight (**00:00 / 12:00 AM**):
-
-1. Open crontab:
-   ```bash
-   crontab -e
-   ```
-2. Add the following line (adjust path to your repository location on EC2, e.g. `/var/www/MANO-DB-Backups`):
-   ```cron
-   # Daily Mano MySQL Backup & GitHub Sync at 00:00 (Midnight)
-   0 0 * * * cd /var/www/MANO-DB-Backups && ./scripts/backup.sh >> logs/cron.log 2>&1
-   ```
+⚠️ This replaces any lifecycle rules the bucket already has. Check first with `aws s3api get-bucket-lifecycle-configuration --bucket mano-db-backups`.
 
 ---
 
-## 🔄 Disaster Recovery Runbook
+## ⏰ Schedule (India Time)
 
-### Case 1: Total Disaster Recovery (Full Server Rebuild)
-If the server or MySQL database is wiped clean:
-1. Clone this repository on the new server or run `git pull`:
-   ```bash
-   git clone <repo_url> MANO-DB-Backups
-   cd MANO-DB-Backups
-   ```
-2. Setup `config/backup.conf` with the new MySQL root/admin credentials.
-3. Run 1-command total restore:
-   ```bash
-   ./scripts/restore.sh latest
-   ```
-   *This automatically uncompresses all database dumps, re-creates each database (`CREATE DATABASE IF NOT EXISTS`), applies all schemas, triggers, routines, and populates all data.*
+Install one hourly cron job. The script decides the tier from India time, whatever the server's time zone is, but cron must fire on the hour **in IST** so midnight lands at 00:00 IST.
 
-To restore a specific timestamped snapshot:
-```bash
-./scripts/restore.sh backups/snapshots/mano_db_snapshot_2026-08-31_000000.tar.gz
+Check the server's time zone with `timedatectl`, then add the matching line with `crontab -e`:
+
+```cron
+# Server time zone is Asia/Kolkata:
+0 * * * * cd /var/www/MANO-DB-Backups && mkdir -p logs && ./scripts/backup.sh >> logs/cron.log 2>&1
+
+# Server time zone is UTC (EC2 default): IST is UTC+05:30, so run at :30 past each UTC hour
+30 * * * * cd /var/www/MANO-DB-Backups && mkdir -p logs && ./scripts/backup.sh >> logs/cron.log 2>&1
 ```
 
-### Case 2: Single Database Rollback
-If only one database needs to be restored (e.g. `MANO-ERP`):
+Manual runs:
 ```bash
-# Restore latest dump for MANO-ERP
+./scripts/backup.sh                 # tier chosen from the current India time
+./scripts/backup.sh --tier daily    # force a tier
+./scripts/backup.sh --no-s3         # skip the S3 upload
+```
+
+---
+
+## 🔄 Restoring Data
+
+`restore.sh` **never drops, overwrites or writes into an existing database**. Every restore creates a new database named `<db>_restored_<YYYYMMDD_HHMM>` (or a name you choose) next to the live one. You can then inspect it, compare it, or copy rows back. Pointing an application at a restored database is a separate, manual step.
+
+```bash
+# Every database from the newest local snapshot -> *_restored_<stamp>
+./scripts/restore.sh latest
+
+# Every database from a specific snapshot
+./scripts/restore.sh backups/snapshots/daily/mano_db_snapshot_2026-12-11_0000_daily.tar.gz
+
+# One database from its newest dump -> MANO-ERP_restored_<stamp>
 ./scripts/restore.sh MANO-ERP
 
-# Or restore specific dump file
-./scripts/restore.sh MANO-ERP backups/latest/MANO-ERP.sql.gz
+# One database from a specific dump, into a name you choose (must not exist yet)
+./scripts/restore.sh MANO-ERP backups/latest/MANO-ERP.sql.gz --target MANO-ERP_check
 ```
 
----
+Restored copies are not cleaned up automatically. Drop them yourself when you no longer need them.
 
-## ☁️ Amazon S3 Off-site Backup
-
-If you also wish to push backups to Amazon S3:
-
-1. Enable S3 in `config/backup.conf`:
-   ```bash
-   S3_ENABLED=true
-   S3_BUCKET="mano-db-backups"
-   S3_REGION="us-east-1"
-   S3_PREFIX="daily"
-   ```
-2. Download backups from S3 on a disaster recovery machine:
-   ```bash
-   # List available S3 backups
-   ./scripts/s3_download.sh --list
-
-   # Download latest snapshot
-   ./scripts/s3_download.sh latest
-   ```
+**Full server rebuild:** on a new server, clone this repo, create `config/backup.conf`, download a snapshot from S3 (below) and run `restore.sh` on it. The databases come back as `*_restored_<stamp>`; rename them or point the apps at them as part of the cut-over.
 
 ---
 
-## 🛡️ Security Best Practices
-- `config/backup.conf` contains sensitive credentials and is strictly **gitignored**. Never force-add it to version control.
-- `config/backup.conf` should always have permissions set to `chmod 600`.
-- All SQL dumps are compressed with `gzip` before staging and pushing.
+## ☁️ Downloading From S3
+
+```bash
+./scripts/s3_download.sh --list              # all tiers
+./scripts/s3_download.sh --list weekly       # one tier
+./scripts/s3_download.sh latest              # newest snapshot of any tier
+./scripts/s3_download.sh latest weekly       # newest weekly snapshot
+./scripts/s3_download.sh mano_db_snapshot_2026-12-06_0000_weekly.tar.gz
+```
+Downloads are saved to `backups/downloads/` and removed after 7 days.
+
+---
+
+## 🩺 Diagnostics
+
+```bash
+./scripts/verify_backup.sh
+```
+Checks the required tools, MySQL connectivity and each database, the backup folder, the integrity of the newest local snapshot, and access to the S3 bucket.
+
+---
+
+## 🛡️ Security
+- `config/backup.conf` holds credentials and is **gitignored**. Never force-add it, and keep it at `chmod 600`.
+- Scripts pass the MySQL password through a private temporary options file, never on the command line.
+- Backups are never committed to git. Off-site copies live only in S3.

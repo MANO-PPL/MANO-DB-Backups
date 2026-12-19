@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Script: restore.sh
-# Purpose: 1-Command Total Disaster Recovery & Single Database Restoration.
+# Purpose: Restore backups into NEW, parallel databases. This script never drops,
+#          overwrites or writes into an existing database, so the live databases
+#          are never touched. Switching an app over to a restored copy is a
+#          separate, manual decision.
 # ==============================================================================
 
 set -euo pipefail
@@ -21,9 +24,27 @@ fi
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
 
+# Pass the MySQL password through a private temporary options file instead of
+# the command line, where other users on the server could see it with `ps`.
+MYSQL_CNF="$(mktemp)"
+chmod 600 "${MYSQL_CNF}"
+TEMP_EXTRACT_DIR=""
+cleanup() {
+    rm -f "${MYSQL_CNF}"
+    if [[ -n "${TEMP_EXTRACT_DIR}" ]]; then
+        rm -rf "${TEMP_EXTRACT_DIR}"
+    fi
+}
+trap cleanup EXIT
+_escaped_pass="${DB_PASS//\\/\\\\}"
+_escaped_pass="${_escaped_pass//\"/\\\"}"
+printf '[client]\npassword="%s"\n' "${_escaped_pass}" > "${MYSQL_CNF}"
+unset _escaped_pass
+
 BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
 LOG_DIR="${LOG_DIR:-${REPO_ROOT}/logs}"
-LOG_FILE="${LOG_FILE:-${LOG_DIR}/restore.log}"
+RESTORE_LOG_FILE="${LOG_DIR}/restore.log"
+export TZ="${BACKUP_TZ:-Asia/Kolkata}"
 
 mkdir -p "${LOG_DIR}"
 
@@ -31,12 +52,10 @@ mkdir -p "${LOG_DIR}"
 log() {
     local level="$1"
     shift
-    local msg="$*"
-    local timestamp
-    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
-    local log_line="[${timestamp}] [${level}] ${msg}"
+    local log_line
+    log_line="[$(date '+%Y-%m-%d %H:%M:%S %Z')] [${level}] $*"
     echo -e "${log_line}"
-    echo "${log_line}" >> "${LOG_FILE}"
+    echo "${log_line}" >> "${RESTORE_LOG_FILE}"
 }
 
 log_info()    { log "INFO" "ℹ️  $*"; }
@@ -47,45 +66,53 @@ log_error()   { log "ERROR" "❌ $*"; }
 # 4. Usage Helper
 show_usage() {
     cat << 'EOF'
-Mano Disaster Recovery & Restore Utility
+Mano Restore Utility (restores into NEW databases, never touches live ones)
 
 Usage:
-  1. Restore full snapshot archive (Total Disaster Recovery):
-     ./restore.sh <path/to/snapshot.tar.gz> [--force]
-     ./restore.sh latest [--force]
+  1. Restore every database from a snapshot archive:
+     ./restore.sh latest
+     ./restore.sh <path/to/snapshot.tar.gz>
+     Each database <db> is restored into a new database <db>_restored_<YYYYMMDD_HHMM>.
 
-  2. Restore single database:
-     ./restore.sh <database_name> [path/to/database.sql.gz] [--force]
-     ./restore.sh MANO-ERP [--force]
+  2. Restore one database:
+     ./restore.sh <database_name> [path/to/database.sql.gz] [--target NEW_DB_NAME]
+     Default source: backups/latest/<database_name>.sql.gz
+     Default target: <database_name>_restored_<YYYYMMDD_HHMM>
 
 Options:
-  --force, -f    Bypass confirmation prompt (Non-interactive mode)
+  --target NAME  Name of the new database (single-database mode only). Must not exist yet.
   --help, -h     Display this help documentation
 
 Examples:
-  ./restore.sh backups/snapshots/mano_db_snapshot_2026-08-31_120000.tar.gz
-  ./restore.sh MANO_Website_db backups/latest/MANO_Website_db.sql.gz --force
   ./restore.sh latest
+  ./restore.sh backups/snapshots/daily/mano_db_snapshot_2026-12-11_0000_daily.tar.gz
+  ./restore.sh MANO-ERP
+  ./restore.sh MANO-ERP backups/latest/MANO-ERP.sql.gz --target MANO-ERP_check
 EOF
 }
 
 # 5. Parse Arguments
-FORCE=false
+TARGET_NAME=""
 POSITIONAL_ARGS=()
 
-for arg in "$@"; do
-    case "${arg}" in
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            TARGET_NAME="${2:-}"
+            shift
+            ;;
         --force|-f)
-            FORCE=true
+            # Kept for compatibility: restores never overwrite anything, so there is nothing to force.
             ;;
         --help|-h)
             show_usage
             exit 0
             ;;
         *)
-            POSITIONAL_ARGS+=("${arg}")
+            POSITIONAL_ARGS+=("$1")
             ;;
     esac
+    shift
 done
 
 if [[ ${#POSITIONAL_ARGS[@]} -eq 0 ]]; then
@@ -95,130 +122,144 @@ fi
 
 TARGET_1="${POSITIONAL_ARGS[0]:-}"
 TARGET_2="${POSITIONAL_ARGS[1]:-}"
+RESTORE_STAMP="$(date +'%Y%m%d_%H%M')"
+
+mysql_cmd() {
+    mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" "$@"
+}
 
 # Test database connectivity
-log_info "Verifying connection to MySQL at ${DB_HOST}:${DB_PORT} as '${DB_USER}'..."
-if ! mysql --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" --password="${DB_PASS}" -e "SELECT 1;" >/dev/null 2>&1; then
+log_info "Verifying connection to MySQL at ${DB_HOST}:${DB_PORT}..."
+if ! mysql_cmd -e "SELECT 1;" >/dev/null 2>&1; then
     log_error "Failed to connect to MySQL database at ${DB_HOST}:${DB_PORT}. Please ensure MySQL service is running."
     exit 1
 fi
 log_success "MySQL connection established."
 
-# 6. Determine Restore Mode
-RESTORE_START=$(date +%s)
-
-# Helper function to confirm dangerous action
-confirm_action() {
-    local target_desc="$1"
-    if [[ "${FORCE}" != "true" ]]; then
-        echo ""
-        echo "🚨 WARNING: This will overwrite or recreate target database(s): [${target_desc}]"
-        read -r -p "👉 Are you sure you want to proceed with restore? (yes/no): " confirmation
-        if [[ "${confirmation}" != "yes" && "${confirmation}" != "y" ]]; then
-            log_warn "Restore cancelled by user."
-            exit 0
-        fi
-    fi
+# Returns 0 if a database with this name already exists (name is validated before this is called).
+database_exists() {
+    local name="$1"
+    local count
+    count=$(mysql_cmd -N -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '${name}';")
+    [[ "${count}" != "0" ]]
 }
 
-# Helper to execute sql dump import
-import_sql_gz() {
+# Load a .sql.gz dump into a brand-new database. Refuses to run if the target exists.
+# Any DROP DATABASE / CREATE DATABASE / USE lines (present in dumps made by older
+# versions of backup.sh) are stripped, so the dump can only write into the new database.
+restore_into_new_db() {
     local sql_file="$1"
-    local db_label="$2"
-    log_info "Restoring [${db_label}] from '${sql_file}'..."
-    
-    if gzip -dc "${sql_file}" | mysql \
-        --host="${DB_HOST}" \
-        --port="${DB_PORT}" \
-        --user="${DB_USER}" \
-        --password="${DB_PASS}" \
-        --max-allowed-packet=512M; then
-        
-        # Verify table count in database
+    local source_db="$2"
+    local target_db="$3"
+
+    if [[ ! "${source_db}" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        log_error "Unexpected source database name '${source_db}'."
+        return 1
+    fi
+    if [[ ! "${target_db}" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        log_error "Invalid target database name '${target_db}' (letters, digits, _ and - only, max 64)."
+        return 1
+    fi
+    if database_exists "${target_db}"; then
+        log_error "Database '${target_db}' already exists. Refusing to touch it; choose another --target."
+        return 1
+    fi
+
+    log_info "Restoring [${source_db}] from '${sql_file}' into NEW database [${target_db}]..."
+    mysql_cmd -e "CREATE DATABASE \`${target_db}\`;"
+
+    # Rewrite references that name the source database explicitly (for example a
+    # trigger or routine written as `MANO-ERP`.table), so they point at the new
+    # database instead of the live one.
+    if gzip -dc "${sql_file}" \
+        | sed -E \
+            -e '/^(\/\*![0-9]+ )?(DROP|CREATE) DATABASE /d' \
+            -e '/^USE `/d' \
+            -e "s/\`${source_db}\`\./\`${target_db}\`./g" \
+            -e "s/(^|[^A-Za-z0-9_\$\`])${source_db}\./\1\`${target_db}\`./g" \
+        | mysql_cmd --max-allowed-packet=512M "${target_db}"; then
+
         local table_count
-        table_count=$(mysql --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" --password="${DB_PASS}" -N -e \
-            "SELECT count(*) FROM information_schema.tables WHERE table_schema = '${db_label}';" 2>/dev/null || echo "N/A")
-        log_success "Restored [${db_label}] successfully! (Tables found: ${table_count})"
+        table_count=$(mysql_cmd -N -e \
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '${target_db}';" 2>/dev/null || echo "N/A")
+        log_success "Restored [${source_db}] into [${target_db}] (tables: ${table_count}). Live database untouched."
         return 0
     else
-        log_error "Failed to restore database [${db_label}] from '${sql_file}'!"
+        log_error "Failed to restore [${source_db}] into [${target_db}]. The partial database '${target_db}' was left for inspection; drop it manually when done."
         return 1
     fi
 }
 
+RESTORE_START=$(date +%s)
+
 # --- Mode A: Single Database Restore ---
-if [[ -n "${TARGET_1}" && "${TARGET_1}" != *.tar.gz && "${TARGET_1}" != "latest" ]]; then
+if [[ "${TARGET_1}" != *.tar.gz && "${TARGET_1}" != "latest" ]]; then
     DB_NAME="${TARGET_1}"
-    SQL_DUMP="${TARGET_2}"
-    
-    if [[ -z "${SQL_DUMP}" ]]; then
-        SQL_DUMP="${BACKUP_DIR}/latest/${DB_NAME}.sql.gz"
-    fi
-    
+    SQL_DUMP="${TARGET_2:-${BACKUP_DIR}/latest/${DB_NAME}.sql.gz}"
+    NEW_DB="${TARGET_NAME:-${DB_NAME}_restored_${RESTORE_STAMP}}"
+
     if [[ ! -f "${SQL_DUMP}" ]]; then
         log_error "Dump file not found: ${SQL_DUMP}"
         exit 1
     fi
-    
-    confirm_action "${DB_NAME}"
-    import_sql_gz "${SQL_DUMP}" "${DB_NAME}"
 
-# --- Mode B: Full Snapshot Archive Disaster Recovery ---
+    restore_into_new_db "${SQL_DUMP}" "${DB_NAME}" "${NEW_DB}"
+
+# --- Mode B: Full Snapshot Archive ---
 else
+    if [[ -n "${TARGET_NAME}" ]]; then
+        log_error "--target only works when restoring a single database."
+        exit 1
+    fi
+
     ARCHIVE_PATH="${TARGET_1}"
-    
+
     if [[ "${ARCHIVE_PATH}" == "latest" ]]; then
-        # Find latest snapshot in snapshots/
-        ARCHIVE_PATH=$(find "${BACKUP_DIR}/snapshots" -type f -name "mano_db_snapshot_*.tar.gz" | sort | tail -n 1)
-        if [[ -z "${ARCHIVE_PATH}" || ! -f "${ARCHIVE_PATH}" ]]; then
+        # Newest snapshot across all tiers (file names start with the timestamp).
+        ARCHIVE_PATH=$(find "${BACKUP_DIR}/snapshots" -type f -name "mano_db_snapshot_*.tar.gz" \
+            | awk -F/ '{print $NF "\t" $0}' | sort | tail -n 1 | cut -f2)
+        if [[ -z "${ARCHIVE_PATH}" ]]; then
             log_error "No snapshot archive found in ${BACKUP_DIR}/snapshots/"
             exit 1
         fi
         log_info "Auto-detected latest snapshot archive: ${ARCHIVE_PATH}"
     fi
-    
+
     if [[ ! -f "${ARCHIVE_PATH}" ]]; then
         log_error "Archive file not found: ${ARCHIVE_PATH}"
         exit 1
     fi
-    
-    confirm_action "ALL DATABASES in $(basename "${ARCHIVE_PATH}")"
-    
-    TEMP_EXTRACT_DIR="${BACKUP_DIR}/.restore_tmp_$(date +%s)"
-    mkdir -p "${TEMP_EXTRACT_DIR}"
-    
+
+    TEMP_EXTRACT_DIR="$(mktemp -d)"
     log_info "Unpacking snapshot archive '${ARCHIVE_PATH}'..."
     tar -xzf "${ARCHIVE_PATH}" -C "${TEMP_EXTRACT_DIR}"
-    
+
+    shopt -s nullglob
     DUMP_FILES=("${TEMP_EXTRACT_DIR}"/*.sql.gz)
-    if [[ ${#DUMP_FILES[@]} -eq 0 || ! -f "${DUMP_FILES[0]}" ]]; then
+    shopt -u nullglob
+    if [[ ${#DUMP_FILES[@]} -eq 0 ]]; then
         log_error "No .sql.gz database dumps found inside archive '${ARCHIVE_PATH}'."
-        rm -rf "${TEMP_EXTRACT_DIR}"
         exit 1
     fi
-    
+
     SUCCESS_COUNT=0
     TOTAL_COUNT=${#DUMP_FILES[@]}
-    
-    log_info "Found ${TOTAL_COUNT} database dump(s) inside archive. Beginning restoration..."
-    
+    log_info "Found ${TOTAL_COUNT} database dump(s). Restoring each into a new database..."
+
     for dump_file in "${DUMP_FILES[@]}"; do
-        filename=$(basename "${dump_file}")
-        db_guess="${filename%.sql.gz}"
-        
-        if import_sql_gz "${dump_file}" "${db_guess}"; then
+        source_db="$(basename "${dump_file}" .sql.gz)"
+        if restore_into_new_db "${dump_file}" "${source_db}" "${source_db}_restored_${RESTORE_STAMP}"; then
             SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
         fi
     done
-    
-    # Clean up extraction directory
-    rm -rf "${TEMP_EXTRACT_DIR}"
-    
-    RESTORE_END=$(date +%s)
-    RESTORE_DURATION=$((RESTORE_END - RESTORE_START))
-    
+
+    RESTORE_DURATION=$(( $(date +%s) - RESTORE_START ))
     log_info "================================================================"
-    log_success "Disaster recovery finished in ${RESTORE_DURATION}s!"
-    log_info "Restored: ${SUCCESS_COUNT}/${TOTAL_COUNT} databases successfully."
+    log_info "Restore finished in ${RESTORE_DURATION}s: ${SUCCESS_COUNT}/${TOTAL_COUNT} databases restored into *_restored_${RESTORE_STAMP}."
+    log_info "Live databases were not touched."
     log_info "================================================================"
+
+    if [[ ${SUCCESS_COUNT} -ne ${TOTAL_COUNT} ]]; then
+        exit 1
+    fi
 fi

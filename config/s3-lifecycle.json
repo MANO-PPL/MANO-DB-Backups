@@ -1,0 +1,22 @@
+{
+  "Rules": [
+    {
+      "ID": "mano-db-hourly-48h",
+      "Filter": { "Prefix": "snapshots/hourly/" },
+      "Status": "Enabled",
+      "Expiration": { "Days": 2 }
+    },
+    {
+      "ID": "mano-db-daily-14d",
+      "Filter": { "Prefix": "snapshots/daily/" },
+      "Status": "Enabled",
+      "Expiration": { "Days": 14 }
+    },
+    {
+      "ID": "mano-db-weekly-180d",
+      "Filter": { "Prefix": "snapshots/weekly/" },
+      "Status": "Enabled",
+      "Expiration": { "Days": 180 }
+    }
+  ]
+}

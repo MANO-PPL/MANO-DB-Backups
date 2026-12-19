@@ -1,0 +1,3 @@
+# Keep Linux (LF) line endings so the bash scripts run on the server,
+# even when the repo is checked out or edited on Windows.
+* text=auto eol=lf

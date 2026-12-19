@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Script: backup.sh
-# Purpose: Automated MySQL multi-database backup, compression, retention pruning,
-#          Git commit & push to GitHub, and optional Amazon S3 synchronization.
+# Purpose: Tiered MySQL backups (hourly / daily / weekly) on India time, with
+#          short local retention on the server and off-site copies in Amazon S3.
+#
+# Tiers (decided automatically from the India time of the run):
+#   - 00:xx IST on WEEKLY_BACKUP_DAY -> weekly (also counts as that day's daily)
+#   - 00:xx IST on other days        -> daily
+#   - any other hour                 -> hourly
+#
+# Local (server) retention:  hourly 48h, daily 7 days, weekly not kept locally.
+# S3 retention:              enforced by S3 lifecycle rules (config/s3-lifecycle.json):
+#                            hourly 2 days, daily 14 days, weekly 180 days.
 # ==============================================================================
 
 set -euo pipefail
@@ -22,52 +31,69 @@ fi
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
 
-# 3. Setup Default Paths
+# Pass the MySQL password through a private temporary options file instead of
+# the command line, where other users on the server could see it with `ps`.
+MYSQL_CNF="$(mktemp)"
+chmod 600 "${MYSQL_CNF}"
+trap 'rm -f "${MYSQL_CNF}"' EXIT
+_escaped_pass="${DB_PASS//\\/\\\\}"
+_escaped_pass="${_escaped_pass//\"/\\\"}"
+printf '[client]\npassword="%s"\n' "${_escaped_pass}" > "${MYSQL_CNF}"
+unset _escaped_pass
+
+# 3. Setup Defaults
 BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
 LOG_DIR="${LOG_DIR:-${REPO_ROOT}/logs}"
 LOG_FILE="${LOG_FILE:-${LOG_DIR}/backup.log}"
-RETENTION_DAYS="${RETENTION_DAYS:-7}"
-GIT_PUSH_BACKUP="${GIT_PUSH_BACKUP:-false}"
-GIT_REMOTE="${GIT_REMOTE:-origin}"
-GIT_BRANCH="${GIT_BRANCH:-main}"
+BACKUP_TZ="${BACKUP_TZ:-Asia/Kolkata}"
+WEEKLY_BACKUP_DAY="${WEEKLY_BACKUP_DAY:-7}"            # 1=Monday ... 7=Sunday
+LOCAL_KEEP_HOURLY_HOURS="${LOCAL_KEEP_HOURLY_HOURS:-48}"
+LOCAL_KEEP_DAILY_DAYS="${LOCAL_KEEP_DAILY_DAYS:-7}"
 S3_ENABLED="${S3_ENABLED:-false}"
+S3_PREFIX="${S3_PREFIX:-snapshots}"
+AWS_PROFILE="${AWS_PROFILE:-}"
 
-mkdir -p "${BACKUP_DIR}" "${LOG_DIR}" "${BACKUP_DIR}/latest" "${BACKUP_DIR}/snapshots"
+# All dates, file names and log lines use India time, whatever the server's time zone is.
+export TZ="${BACKUP_TZ}"
+
+mkdir -p "${BACKUP_DIR}/latest" "${BACKUP_DIR}/snapshots/hourly" "${BACKUP_DIR}/snapshots/daily" "${LOG_DIR}"
 
 # 4. CLI Argument Parsing
-SKIP_GIT=false
 SKIP_S3=false
+TIER="auto"
 
-for arg in "$@"; do
-    case "${arg}" in
-        --no-git)
-            SKIP_GIT=true
-            shift
-            ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --no-s3)
             SKIP_S3=true
+            ;;
+        --tier)
+            TIER="${2:-}"
             shift
             ;;
         --help|-h)
             echo "Usage: ./backup.sh [OPTIONS]"
             echo ""
             echo "Options:"
-            echo "  --no-git    Skip automated Git commit and push"
-            echo "  --no-s3     Skip Amazon S3 upload"
-            echo "  --help, -h  Display this help message"
+            echo "  --tier hourly|daily|weekly   Force a tier (default: chosen from India time)"
+            echo "  --no-s3                      Skip Amazon S3 upload"
+            echo "  --help, -h                   Display this help message"
             exit 0
             ;;
+        *)
+            echo "❌ Unknown option: $1 (see --help)"
+            exit 1
+            ;;
     esac
+    shift
 done
 
 # 5. Logging Helpers
 log() {
     local level="$1"
     shift
-    local msg="$*"
-    local timestamp
-    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
-    local log_line="[${timestamp}] [${level}] ${msg}"
+    local log_line
+    log_line="[$(date '+%Y-%m-%d %H:%M:%S %Z')] [${level}] $*"
     echo -e "${log_line}"
     echo "${log_line}" >> "${LOG_FILE}"
 }
@@ -77,31 +103,61 @@ log_success() { log "SUCCESS" "✅ $*"; }
 log_warn()    { log "WARN" "⚠️  $*"; }
 log_error()   { log "ERROR" "❌ $*"; }
 
-# 6. Pre-flight Checks
+# 6. Prevent overlapping runs (e.g. a slow dump still running when the next hour starts)
+exec 9>"${LOG_DIR}/backup.lock"
+if ! flock -n 9; then
+    log_warn "Another backup is still running. Skipping this run."
+    exit 0
+fi
+
+# 7. Decide the tier
+if [[ "${TIER}" == "auto" ]]; then
+    if [[ "$(date +%H)" == "00" ]]; then
+        if [[ "$(date +%u)" == "${WEEKLY_BACKUP_DAY}" ]]; then
+            TIER="weekly"
+        else
+            TIER="daily"
+        fi
+    else
+        TIER="hourly"
+    fi
+fi
+
+case "${TIER}" in
+    hourly) LOCAL_TIER="hourly"; S3_TIERS=("hourly") ;;
+    daily)  LOCAL_TIER="daily";  S3_TIERS=("daily") ;;
+    weekly) LOCAL_TIER="daily";  S3_TIERS=("daily" "weekly") ;;  # weekly also serves as that day's daily
+    *)
+        log_error "Invalid tier '${TIER}'. Use hourly, daily or weekly."
+        exit 1
+        ;;
+esac
+
 log_info "================================================================"
-log_info "Starting Mano MySQL Backup Workflow"
+log_info "Starting Mano MySQL Backup (${TIER})"
 log_info "================================================================"
 
 START_TIME=$(date +%s)
-DATE_TAG="$(date +'%Y-%m-%d')"
-TIMESTAMP="$(date +'%Y-%m-%d_%H%M%S')"
-SNAPSHOT_NAME="mano_db_snapshot_${TIMESTAMP}"
-SNAPSHOT_ARCHIVE="${BACKUP_DIR}/snapshots/${SNAPSHOT_NAME}.tar.gz"
+TIMESTAMP="$(date +'%Y-%m-%d_%H%M')"
+SNAPSHOT_NAME="mano_db_snapshot_${TIMESTAMP}_${TIER}"
+SNAPSHOT_ARCHIVE="${BACKUP_DIR}/snapshots/${LOCAL_TIER}/${SNAPSHOT_NAME}.tar.gz"
 STAGE_DIR="${BACKUP_DIR}/.staging_${TIMESTAMP}"
 
 mkdir -p "${STAGE_DIR}"
 
 # Test database connectivity
-log_info "Testing MySQL connection to ${DB_HOST}:${DB_PORT} as user '${DB_USER}'..."
-if ! mysql --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" --password="${DB_PASS}" -e "SELECT 1;" >/dev/null 2>&1; then
+log_info "Testing MySQL connection to ${DB_HOST}:${DB_PORT}..."
+if ! mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" -e "SELECT 1;" >/dev/null 2>&1; then
     log_error "Failed to connect to MySQL database at ${DB_HOST}:${DB_PORT}."
     rm -rf "${STAGE_DIR}"
     exit 1
 fi
 log_success "MySQL connection successful."
 
-# 7. Execute Dumps for Each Database
+# 8. Execute Dumps for Each Database
 DUMP_COUNT=0
+FAILED_DBS=()
+S3_FAILED=false
 TOTAL_DBS=${#DATABASES[@]}
 
 log_info "Backing up ${TOTAL_DBS} database(s): ${DATABASES[*]}"
@@ -109,36 +165,36 @@ log_info "Backing up ${TOTAL_DBS} database(s): ${DATABASES[*]}"
 for db in "${DATABASES[@]}"; do
     DB_START=$(date +%s)
     DUMP_FILE="${STAGE_DIR}/${db}.sql.gz"
-    
+
     log_info "Dumping database '${db}'..."
-    
-    # mysqldump with single-transaction, quick, routines, triggers, events, and database recreate headers
+
+    # The dump deliberately contains no DROP/CREATE DATABASE or USE statements,
+    # so it can only be loaded into a database chosen at restore time.
     if mysqldump \
-        --host="${DB_HOST}" \
+        --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" \
         --port="${DB_PORT}" \
         --user="${DB_USER}" \
-        --password="${DB_PASS}" \
         --single-transaction \
         --quick \
         --routines \
         --triggers \
         --events \
         --no-tablespaces \
-        --databases "${db}" \
-        --add-drop-database \
+        "${db}" \
         | gzip -c > "${DUMP_FILE}"; then
-        
-        DB_END=$(date +%s)
-        DB_DURATION=$((DB_END - DB_START))
+
+        DB_DURATION=$(( $(date +%s) - DB_START ))
         FILE_SIZE=$(du -h "${DUMP_FILE}" | awk '{print $1}')
-        
+
         # Copy to latest directory for quick single DB restores
         cp "${DUMP_FILE}" "${BACKUP_DIR}/latest/${db}.sql.gz"
-        
+
         log_success "Database '${db}' backed up successfully (${FILE_SIZE}, ${DB_DURATION}s)."
         DUMP_COUNT=$((DUMP_COUNT + 1))
     else
         log_error "Failed to dump database '${db}'!"
+        rm -f "${DUMP_FILE}"
+        FAILED_DBS+=("${db}")
     fi
 done
 
@@ -148,85 +204,79 @@ if [[ ${DUMP_COUNT} -eq 0 ]]; then
     exit 1
 fi
 
-# 8. Package Snapshot Archive
-log_info "Packaging all database dumps into snapshot archive: ${SNAPSHOT_NAME}.tar.gz..."
+# 9. Package Snapshot Archive
+log_info "Packaging dumps into ${SNAPSHOT_NAME}.tar.gz..."
 tar -czf "${SNAPSHOT_ARCHIVE}" -C "${STAGE_DIR}" .
 SNAPSHOT_SIZE=$(du -h "${SNAPSHOT_ARCHIVE}" | awk '{print $1}')
 log_success "Snapshot archive created: ${SNAPSHOT_ARCHIVE} (${SNAPSHOT_SIZE})"
-
-# Clean up staging directory
 rm -rf "${STAGE_DIR}"
 
-# 9. Apply Rolling Retention Policy (7 Days)
-log_info "Applying local rolling retention policy (${RETENTION_DAYS} days)..."
-DELETED_FILES=$(find "${BACKUP_DIR}/snapshots" -type f -name "mano_db_snapshot_*.tar.gz" -mtime +"${RETENTION_DAYS}" -print)
-if [[ -n "${DELETED_FILES}" ]]; then
-    echo "${DELETED_FILES}" | while read -r old_file; do
-        rm -f "${old_file}"
-        log_info "Pruned expired snapshot: $(basename "${old_file}")"
-    done
-else
-    log_info "No expired snapshots older than ${RETENTION_DAYS} days to prune."
-fi
-
-# 10. Automated Git Push to GitHub
-if [[ "${GIT_PUSH_BACKUP}" == "true" && "${SKIP_GIT}" == "false" ]]; then
-    log_info "Synchronizing backups with Git repository..."
-    cd "${REPO_ROOT}"
-    
-    if command -v git >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/.git" ]]; then
-        git add "${BACKUP_DIR}/"
-        
-        if git diff --staged --quiet; then
-            log_info "No backup file changes detected to commit."
-        else
-            COMMIT_MSG="chore(backup): automated snapshot ${TIMESTAMP} (${DUMP_COUNT}/${TOTAL_DBS} databases)"
-            git commit -m "${COMMIT_MSG}"
-            log_info "Committed backup snapshot to Git."
-            
-            # Check if remote exists before attempting push
-            if git remote | grep -q "^${GIT_REMOTE}$"; then
-                log_info "Pushing backup commit to ${GIT_REMOTE}/${GIT_BRANCH}..."
-                if git push "${GIT_REMOTE}" "${GIT_BRANCH}"; then
-                    log_success "Successfully pushed backup to GitHub (${GIT_REMOTE}/${GIT_BRANCH})."
-                else
-                    log_warn "Git push failed! Please check your SSH keys or GitHub credentials on this server."
-                fi
-            else
-                log_warn "Git remote '${GIT_REMOTE}' not configured yet. Committed locally. Run 'git remote add ${GIT_REMOTE} <url>' to enable auto-push."
-            fi
-        fi
-    else
-        log_warn "Git repository not initialized in ${REPO_ROOT} or git not installed. Skipping Git push."
-    fi
-fi
-
-# 11. Amazon S3 Upload (If Enabled)
+# 10. Amazon S3 Upload (If Enabled)
 if [[ "${S3_ENABLED}" == "true" && "${SKIP_S3}" == "false" ]]; then
-    log_info "Uploading snapshot archive to Amazon S3 (s3://${S3_BUCKET}/${S3_PREFIX}/)..."
     if command -v aws >/dev/null 2>&1; then
-        AWS_CMD="aws"
+        AWS_ARGS=()
         if [[ -n "${AWS_PROFILE}" ]]; then
-            AWS_CMD="aws --profile ${AWS_PROFILE}"
+            AWS_ARGS=(--profile "${AWS_PROFILE}")
         fi
-        
-        if ${AWS_CMD} s3 cp "${SNAPSHOT_ARCHIVE}" "s3://${S3_BUCKET}/${S3_PREFIX}/${SNAPSHOT_NAME}.tar.gz" --region "${S3_REGION}"; then
-            log_success "Uploaded to Amazon S3: s3://${S3_BUCKET}/${S3_PREFIX}/${SNAPSHOT_NAME}.tar.gz"
-        else
-            log_error "Amazon S3 upload failed!"
-        fi
+        for s3_tier in "${S3_TIERS[@]}"; do
+            S3_URI="s3://${S3_BUCKET}/${S3_PREFIX}/${s3_tier}/${SNAPSHOT_NAME}.tar.gz"
+            log_info "Uploading to ${S3_URI}..."
+            if aws ${AWS_ARGS[@]+"${AWS_ARGS[@]}"} s3 cp "${SNAPSHOT_ARCHIVE}" "${S3_URI}" --region "${S3_REGION}" --only-show-errors; then
+                log_success "Uploaded to ${S3_URI}"
+            else
+                log_error "Amazon S3 upload failed: ${S3_URI}"
+                S3_FAILED=true
+            fi
+        done
     else
-        log_warn "AWS CLI not found. Skipping S3 upload."
+        log_error "AWS CLI not found, so the snapshot was NOT uploaded to S3."
+        S3_FAILED=true
     fi
+fi
+
+# 11. Local retention: keep the server clean.
+#     hourly: LOCAL_KEEP_HOURLY_HOURS, daily: LOCAL_KEEP_DAILY_DAYS. Weekly copies live only in S3.
+prune_local() {
+    local dir="$1"
+    local max_minutes="$2"
+    local old_file
+    while IFS= read -r old_file; do
+        [[ -z "${old_file}" ]] && continue
+        rm -f "${old_file}"
+        log_info "Pruned expired local snapshot: $(basename "${old_file}")"
+    done < <(find "${dir}" -maxdepth 1 -type f -name "mano_db_snapshot_*.tar.gz" -mmin +"${max_minutes}" -print)
+}
+
+log_info "Applying local retention (hourly ${LOCAL_KEEP_HOURLY_HOURS}h, daily ${LOCAL_KEEP_DAILY_DAYS} days)..."
+prune_local "${BACKUP_DIR}/snapshots/hourly" $(( LOCAL_KEEP_HOURLY_HOURS * 60 ))
+prune_local "${BACKUP_DIR}/snapshots/daily" $(( LOCAL_KEEP_DAILY_DAYS * 24 * 60 ))
+# Snapshots from the older layout (directly under snapshots/) follow the daily rule.
+prune_local "${BACKUP_DIR}/snapshots" $(( LOCAL_KEEP_DAILY_DAYS * 24 * 60 ))
+# Snapshots downloaded from S3 for a restore also follow the daily rule.
+if [[ -d "${BACKUP_DIR}/downloads" ]]; then
+    prune_local "${BACKUP_DIR}/downloads" $(( LOCAL_KEEP_DAILY_DAYS * 24 * 60 ))
 fi
 
 # 12. Completion Summary
-END_TIME=$(date +%s)
-TOTAL_DURATION=$((END_TIME - START_TIME))
+TOTAL_DURATION=$(( $(date +%s) - START_TIME ))
 
 log_info "================================================================"
-log_success "Backup finished successfully in ${TOTAL_DURATION}s!"
+if [[ ${#FAILED_DBS[@]} -eq 0 && "${S3_FAILED}" == "false" ]]; then
+    log_success "Backup (${TIER}) finished successfully in ${TOTAL_DURATION}s!"
+else
+    log_error "Backup (${TIER}) finished WITH ERRORS in ${TOTAL_DURATION}s!"
+    if [[ ${#FAILED_DBS[@]} -gt 0 ]]; then
+        log_error "Databases that failed to dump: ${FAILED_DBS[*]}"
+    fi
+    if [[ "${S3_FAILED}" == "true" ]]; then
+        log_error "The snapshot was not fully uploaded to S3."
+    fi
+fi
 log_info "Snapshot: ${SNAPSHOT_ARCHIVE} (${SNAPSHOT_SIZE})"
 log_info "Databases Backed Up: ${DUMP_COUNT}/${TOTAL_DBS}"
-log_info "Latest individual dumps available at: ${BACKUP_DIR}/latest/"
 log_info "================================================================"
+
+# Exit non-zero on any failure so cron and monitoring can notice it.
+if [[ ${#FAILED_DBS[@]} -gt 0 || "${S3_FAILED}" == "true" ]]; then
+    exit 1
+fi

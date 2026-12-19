@@ -6,16 +6,17 @@
 #    cp config/backup.conf.example config/backup.conf
 # 2. Set strict permissions:
 #    chmod 600 config/backup.conf
-# 3. Fill in your actual database credentials, Git settings, and S3 parameters.
+# 3. Fill in your actual database credentials and S3 parameters.
+#    Never commit config/backup.conf (it is gitignored).
 # ==============================================================================
 
 # --- Database Connection Settings ---
-DB_USER="dev_admin"
+DB_USER="YOUR_DB_USER"
 DB_PASS="YOUR_DB_PASSWORD"
 DB_HOST="127.0.0.1"
 DB_PORT="3306"
 
-# List of databases to backup (space-separated)
+# List of databases to backup
 DATABASES=(
     "MANO_Website_db"
     "Attendance_DB"
@@ -23,28 +24,31 @@ DATABASES=(
     "MANO-ERP"
 )
 
-# --- Storage & Retention Settings ---
-# Backups are stored in this repository's 'backups' directory by default
+# --- Schedule ---
+# Time zone used to decide hourly / daily / weekly tiers and to name files.
+BACKUP_TZ="Asia/Kolkata"
+# Day the weekly snapshot is taken at midnight (1=Monday ... 7=Sunday).
+WEEKLY_BACKUP_DAY=7
+
+# --- Local Storage on the Server (kept small on purpose) ---
 BACKUP_DIR="${REPO_ROOT}/backups"
+LOCAL_KEEP_HOURLY_HOURS=48     # hourly snapshots kept on the server for 48 hours
+LOCAL_KEEP_DAILY_DAYS=7        # daily snapshots kept on the server for 7 days
+# Weekly snapshots are kept only in S3.
 
-# Rolling retention: Number of days to keep local/in-repo backup snapshots
-RETENTION_DAYS=7
-
-# --- Amazon S3 Off-Site Storage Settings ---
-# Automatically sync daily backup snapshots to Amazon S3
+# --- Amazon S3 Off-Site Storage ---
+# Snapshots go to s3://<S3_BUCKET>/<S3_PREFIX>/{hourly,daily,weekly}/
+# S3 retention (hourly 2 days, daily 14 days, weekly 180 days) is enforced by
+# the bucket's lifecycle rules in config/s3-lifecycle.json. If you change
+# S3_PREFIX, change the prefixes in that file too.
 S3_ENABLED=true
 S3_BUCKET="mano-db-backups"
 S3_REGION="us-east-1"
-S3_PREFIX="daily"
+S3_PREFIX="snapshots"
 
 # Optional AWS CLI profile (leave empty to use default EC2 IAM role or ~/.aws/credentials)
 AWS_PROFILE=""
 
-# --- Optional Git Remote Push (Disabled by default) ---
-GIT_PUSH_BACKUP=false
-GIT_REMOTE="origin"
-GIT_BRANCH="main"
-
-# --- Logging & Alerts ---
+# --- Logging ---
 LOG_DIR="${REPO_ROOT}/logs"
 LOG_FILE="${LOG_DIR}/backup.log"
