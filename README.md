@@ -66,7 +66,6 @@ Server retention is set in `config/backup.conf`. S3 retention is set by the buck
 MANO-DB-Backups/
 ├── .gitattributes             # Forces LF line endings so the scripts run on Linux
 ├── .gitignore                 # Excludes backups, logs and the live backup.conf
-├── PREVIOUS_ISSUES.md         # Summary of previous backup issues and fixes
 ├── README.md                  # This runbook
 ├── RECOVERY_GUIDE.md          # Step-by-step guide if a DB or data is deleted
 ├── backups/                   # Local only on EC2 (gitignored)
