@@ -7,6 +7,9 @@
 
 set -euo pipefail
 
+# Ensure restricted environments/cron find aws (/usr/local/bin)
+export PATH="/usr/local/mysql/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -57,6 +60,13 @@ fi
 
 ACTION="$1"
 TIER_FILTER="${2:-}"
+
+if [[ "${ACTION}" != "--help" && "${ACTION}" != "-h" ]]; then
+    if ! command -v aws >/dev/null 2>&1; then
+        echo "❌ [ERROR] Required command 'aws' not found (PATH=${PATH})."
+        exit 1
+    fi
+fi
 
 if [[ -n "${TIER_FILTER}" && ! "${TIER_FILTER}" =~ ^(hourly|daily|weekly)$ ]]; then
     echo "❌ Unknown tier '${TIER_FILTER}'. Use hourly, daily or weekly."
@@ -111,6 +121,8 @@ DESTINATION="${DOWNLOAD_DIR}/$(basename "${KEY}")"
 echo "⬇️  Downloading s3://${S3_BUCKET}/${KEY} to ${DESTINATION}..."
 
 if aws "${AWS_ARGS[@]}" s3 cp "s3://${S3_BUCKET}/${KEY}" "${DESTINATION}" --only-show-errors; then
+    # aws keeps the S3 upload date. Use today, or the cleanup could delete an old backup right away.
+    touch "${DESTINATION}"
     echo "✅ Download complete: ${DESTINATION}"
     echo "👉 Restore it into new databases (live databases are not touched):"
     echo "   ./scripts/restore.sh ${DESTINATION}"

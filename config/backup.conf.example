@@ -20,8 +20,8 @@ DB_PORT="3306"
 DATABASES=(
     "MANO_Website_db"
     "Attendance_DB"
-    "RazorPayments_db"
     "MANO-ERP"
+    "MANO-SHEETS"
 )
 
 # --- Schedule ---
@@ -32,13 +32,13 @@ WEEKLY_BACKUP_DAY=7
 
 # --- Local Storage on the Server (kept small on purpose) ---
 BACKUP_DIR="${REPO_ROOT}/backups"
-LOCAL_KEEP_HOURLY_HOURS=48     # hourly snapshots kept on the server for 48 hours
-LOCAL_KEEP_DAILY_DAYS=7        # daily snapshots kept on the server for 7 days
-# Weekly snapshots are kept only in S3.
+LOCAL_KEEP_HOURLY_HOURS=48     # hourly snapshots kept on EC2 only for 48 hours (2 days)
+LOCAL_KEEP_DAILY_DAYS=7        # downloads from S3, and daily/weekly snapshots that failed to upload
+# Daily and weekly snapshots are stored in S3 only, unless the upload fails.
 
 # --- Amazon S3 Off-Site Storage ---
-# Snapshots go to s3://<S3_BUCKET>/<S3_PREFIX>/{hourly,daily,weekly}/
-# S3 retention (hourly 2 days, daily 14 days, weekly 180 days) is enforced by
+# Daily & weekly snapshots go to s3://<S3_BUCKET>/<S3_PREFIX>/{daily,weekly}/
+# S3 retention (daily 7 days, weekly 30 days) is enforced by
 # the bucket's lifecycle rules in config/s3-lifecycle.json. If you change
 # S3_PREFIX, change the prefixes in that file too.
 S3_ENABLED=true

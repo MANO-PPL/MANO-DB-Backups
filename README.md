@@ -1,6 +1,6 @@
 # Mano MySQL Backups (`MANO-DB-Backups`)
 
-Tiered MySQL backups for the Mano databases (`MANO_Website_db`, `Attendance_DB`, `RazorPayments_db`, `MANO-ERP`), run on India time, with a small local footprint on the server and off-site copies in Amazon S3. Restores always go into **new, parallel databases**; the live databases are never dropped or overwritten.
+Tiered MySQL backups for the Mano databases (`MANO_Website_db`, `Attendance_DB`, `MANO-ERP`, `MANO-SHEETS`), run on India time, with a small local footprint on the server and off-site copies in Amazon S3. Restores always go into **new, parallel databases**; the live databases are never dropped or overwritten.
 
 This repository holds only the tooling: scripts, a config template, S3 lifecycle rules and this runbook. It holds no backup data. The cron job, the S3 bucket and its lifecycle rules, the IAM role and MySQL itself are set up on the server and in AWS.
 
@@ -31,17 +31,17 @@ flowchart TD
     W --> X[mysqldump each DB, gzip, tar.gz snapshot]
     D --> X
     H --> X
-    X --> L[Server: backups/snapshots/hourly or daily]
-    X --> S[S3: snapshots/hourly, daily, weekly]
-    L --> P[Prune: hourly after 48h, daily after 7 days]
-    S --> R[S3 lifecycle: hourly 2 days, daily 14 days, weekly 180 days]
+    X --> L[EC2 only: backups/snapshots/hourly]
+    X --> S[S3 only: snapshots/daily, weekly]
+    L --> P[Prune hourly after 48h / 2 days]
+    S --> R[S3 lifecycle: daily 7 days, weekly 30 days]
 ```
 
 Each run:
 1. Dumps every database with `mysqldump --single-transaction` (consistent, no table locks), including routines, triggers and events. Dumps contain no `DROP DATABASE`, `CREATE DATABASE` or `USE` statements.
 2. Packs the dumps into `mano_db_snapshot_<YYYY-MM-DD_HHMM>_<tier>.tar.gz` (time in IST) and copies each dump to `backups/latest/`.
-3. Uploads the snapshot to S3. A weekly snapshot is uploaded to both `daily/` and `weekly/`.
-4. Deletes expired local snapshots.
+3. Uploads daily and weekly snapshots to S3 (`snapshots/daily/` or `snapshots/weekly/`). Hourly stays on EC2 only.
+4. Deletes expired local snapshots. A daily or weekly snapshot that could not be uploaded stays in `backups/snapshots/` for 7 days.
 5. Exits with an error if any database or upload failed, so cron and monitoring can notice.
 
 Overlapping runs are prevented with a lock: if a backup is still running when the next hour starts, the new run is skipped.
@@ -50,13 +50,13 @@ Overlapping runs are prevented with a lock: if a backup is still running when th
 
 ## 🗓️ Retention
 
-| Tier | Taken | On the server | In S3 |
+| Tier | Taken | On EC2 | In S3 |
 |---|---|---|---|
-| Hourly | Every hour except midnight | 48 hours | 2 days |
-| Daily | Midnight IST | 7 days | 14 days |
-| Weekly | Midnight IST on Sunday | Not kept | 180 days |
+| Hourly | Every hour except midnight | **48 hours (2 days)** | Not uploaded |
+| **Daily** | Midnight IST | Not kept | **7 days (1 week)** |
+| **Weekly** | Midnight IST on Sunday | Not kept | **30 days (1 month)** |
 
-Server retention is set in `config/backup.conf`. S3 retention is set by the bucket's lifecycle rules in `config/s3-lifecycle.json` (see Setup step 3). To keep weekly snapshots permanently, remove the `mano-db-weekly-180d` rule from that file before applying it.
+Server retention is set in `config/backup.conf`. S3 retention is set by the bucket's lifecycle rules in `config/s3-lifecycle.json` (see Setup step 3).
 
 ---
 
@@ -66,16 +66,22 @@ Server retention is set in `config/backup.conf`. S3 retention is set by the buck
 MANO-DB-Backups/
 ├── .gitattributes             # Forces LF line endings so the scripts run on Linux
 ├── .gitignore                 # Excludes backups, logs and the live backup.conf
+├── PREVIOUS_ISSUES.md         # Summary of previous backup issues and fixes
 ├── README.md                  # This runbook
-├── backups/                   # Local only (gitignored)
+├── RECOVERY_GUIDE.md          # Step-by-step guide if a DB or data is deleted
+├── backups/                   # Local only on EC2 (gitignored)
 │   ├── latest/                # Newest .sql.gz dump per database
-│   ├── snapshots/hourly/      # Kept 48 hours
-│   ├── snapshots/daily/       # Kept 7 days
+│   ├── snapshots/hourly/      # Hourly .tar.gz archives (EC2 only, kept 48h / 2 days)
 │   └── downloads/             # Snapshots fetched from S3 for a restore (kept 7 days)
 ├── config/
 │   ├── backup.conf.example    # Configuration template (committed)
 │   ├── backup.conf            # Live credentials (gitignored, chmod 600)
-│   └── s3-lifecycle.json      # S3 retention rules
+│   └── s3-lifecycle.json      # S3 retention rules (daily 7d, weekly 30d)
+├── logs/                      # Local only (gitignored)
+│   ├── backup.log             # Backup script run log
+│   ├── cron.log               # Cron stdout/stderr log
+│   ├── backup.lock            # Lock file preventing overlapping runs
+│   └── restore.log            # Restore script run log
 └── scripts/
     ├── backup.sh              # Tiered backup, S3 upload and local cleanup
     ├── restore.sh             # Restore into new, parallel databases
@@ -140,8 +146,8 @@ Manual runs:
 # Every database from the newest local snapshot -> *_restored_<stamp>
 ./scripts/restore.sh latest
 
-# Every database from a specific snapshot
-./scripts/restore.sh backups/snapshots/daily/mano_db_snapshot_2026-12-11_0000_daily.tar.gz
+# Every database from a specific snapshot (daily and weekly: download it from S3 first)
+./scripts/restore.sh backups/downloads/mano_db_snapshot_2026-12-11_0000_daily.tar.gz
 
 # One database from its newest dump -> MANO-ERP_restored_<stamp>
 ./scripts/restore.sh MANO-ERP
@@ -153,6 +159,10 @@ Manual runs:
 Restored copies are not cleaned up automatically. Drop them yourself when you no longer need them.
 
 **Full server rebuild:** on a new server, clone this repo, create `config/backup.conf`, download a snapshot from S3 (below) and run `restore.sh` on it. The databases come back as `*_restored_<stamp>`; rename them or point the apps at them as part of the cut-over.
+
+### If a Database Is Deleted or Data Is Erased
+
+See the full step-by-step [RECOVERY_GUIDE.md](RECOVERY_GUIDE.md) for beginner-friendly instructions on finding a backup (EC2 or S3), restoring into a new database, verifying the data, and cleaning up.
 
 ---
 

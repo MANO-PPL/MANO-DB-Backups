@@ -9,6 +9,9 @@
 
 set -euo pipefail
 
+# Ensure non-interactive shells/cron find mysql and standard CLI tools
+export PATH="/usr/local/mysql/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 # 1. Determine Repository Root
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -128,10 +131,22 @@ mysql_cmd() {
     mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" "$@"
 }
 
+# Verify required CLI tools are available before connecting to MySQL
+for cmd in mysql gzip tar; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        log_error "Required command '${cmd}' not found (PATH=${PATH})."
+        exit 1
+    fi
+done
+
 # Test database connectivity
 log_info "Verifying connection to MySQL at ${DB_HOST}:${DB_PORT}..."
-if ! mysql_cmd -e "SELECT 1;" >/dev/null 2>&1; then
+MYSQL_ERR=""
+if ! MYSQL_ERR=$(mysql_cmd -e "SELECT 1;" 2>&1 >/dev/null); then
     log_error "Failed to connect to MySQL database at ${DB_HOST}:${DB_PORT}. Please ensure MySQL service is running."
+    if [[ -n "${MYSQL_ERR}" ]]; then
+        log_error "MySQL error: ${MYSQL_ERR}"
+    fi
     exit 1
 fi
 log_success "MySQL connection established."

@@ -7,6 +7,9 @@
 
 set -euo pipefail
 
+# Ensure non-interactive shells/cron find mysql/mysqldump and aws
+export PATH="/usr/local/mysql/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -66,7 +69,8 @@ done
 # 2. Check Database Connection & Target DBs
 echo ""
 echo "--- 2. Database Connectivity ---"
-if mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" -e "SELECT 1;" >/dev/null 2>&1; then
+MYSQL_ERR=""
+if MYSQL_ERR=$(mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_PORT}" --user="${DB_USER}" -e "SELECT 1;" 2>&1 >/dev/null); then
     check_pass "Connected to MySQL server at ${DB_HOST}:${DB_PORT} as '${DB_USER}'"
     
     for db in "${DATABASES[@]}"; do
@@ -77,7 +81,7 @@ if mysql --defaults-extra-file="${MYSQL_CNF}" --host="${DB_HOST}" --port="${DB_P
         fi
     done
 else
-    check_fail "Failed to connect to MySQL at ${DB_HOST}:${DB_PORT}"
+    check_fail "Failed to connect to MySQL at ${DB_HOST}:${DB_PORT}${MYSQL_ERR:+ (${MYSQL_ERR})}"
 fi
 
 # 3. Check Directory Permissions
