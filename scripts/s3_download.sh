@@ -12,21 +12,14 @@ export PATH="/usr/local/mysql/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
 CONFIG_FILE="${REPO_ROOT}/config/backup.conf"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "❌ [ERROR] Configuration file not found: ${CONFIG_FILE}"
     exit 1
 fi
-
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
 
-BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
-S3_BUCKET="${S3_BUCKET:-mano-db-backups}"
-S3_PREFIX="${S3_PREFIX:-snapshots}"
-S3_REGION="${S3_REGION:-us-east-1}"
-AWS_PROFILE="${AWS_PROFILE:-}"
 DOWNLOAD_DIR="${BACKUP_DIR}/downloads"
 
 AWS_ARGS=(--region "${S3_REGION}")

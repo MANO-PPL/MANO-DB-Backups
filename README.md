@@ -34,7 +34,7 @@ flowchart TD
     X --> L[EC2 only: backups/snapshots/hourly]
     X --> S[S3 only: snapshots/daily, weekly]
     L --> P[Prune hourly after 48h / 2 days]
-    S --> R[S3 lifecycle: daily 7 days, weekly 30 days]
+    S --> R[Prune from EC2: daily 7 days, weekly 30 days]
 ```
 
 Each run:
@@ -56,7 +56,7 @@ Overlapping runs are prevented with a lock: if a backup is still running when th
 | **Daily** | Midnight IST | Not kept | **7 days (1 week)** |
 | **Weekly** | Midnight IST on Sunday | Not kept | **30 days (1 month)** |
 
-Server retention is set in `config/backup.conf`. S3 retention is set by the bucket's lifecycle rules in `config/s3-lifecycle.json` (see Setup step 3).
+Server and S3 retention are configured in `config/backup.conf` (and pruned automatically by `scripts/backup.sh`; S3 cleanup requires `s3:DeleteObject`). `config/s3-lifecycle.json` is kept as an optional alternative.
 
 ---
 
@@ -82,7 +82,8 @@ MANO-DB-Backups/
 │   ├── backup.lock            # Lock file preventing overlapping runs
 │   └── restore.log            # Restore script run log
 └── scripts/
-    ├── backup.sh              # Tiered backup, S3 upload and local cleanup
+    ├── backup.sh              # Tiered backup, S3 upload and cleanup
+    ├── delete.sh              # Delete expired backups on EC2 and in S3
     ├── restore.sh             # Restore into new, parallel databases
     ├── s3_download.sh         # List and download snapshots from S3
     └── verify_backup.sh       # System and connectivity diagnostics
@@ -104,13 +105,8 @@ Fill in `DB_USER`, `DB_PASS` and the S3 settings. The MySQL user needs `SELECT`,
 ./scripts/verify_backup.sh
 ```
 
-### 3. Apply the S3 retention rules (once)
-```bash
-aws s3api put-bucket-lifecycle-configuration \
-    --bucket mano-db-backups \
-    --lifecycle-configuration file://config/s3-lifecycle.json
-```
-⚠️ This replaces any lifecycle rules the bucket already has. Check first with `aws s3api get-bucket-lifecycle-configuration --bucket mano-db-backups`.
+### 3. S3 cleanup (already handled by `backup.sh`)
+`backup.sh` automatically deletes expired S3 backups (`S3_KEEP_DAILY_DAYS=7`, `S3_KEEP_WEEKLY_DAYS=30`) using the EC2 IAM role's `s3:DeleteObject` permission. No S3 lifecycle rules are required (`config/s3-lifecycle.json` is kept only if you ever switch to S3-managed expiration).
 
 ---
 

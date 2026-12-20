@@ -10,7 +10,7 @@
 #   - any other hour                 -> hourly
 #
 # Local (server) retention:  hourly 48h (EC2 only). Daily/weekly removed from EC2 after S3 upload succeeds.
-# S3 retention:              enforced by S3 lifecycle rules (config/s3-lifecycle.json):
+# S3 retention:              pruned from EC2 by backup.sh (requires s3:DeleteObject):
 #                            daily 7 days (1 week), weekly 30 days (1 month).
 # ==============================================================================
 
@@ -19,20 +19,17 @@ set -euo pipefail
 # Ensure cron finds mysql/mysqldump (/usr/local/mysql/bin) and aws (/usr/local/bin)
 export PATH="/usr/local/mysql/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-# 1. Determine Repository Root
+# 1. Load Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-# 2. Load Configuration
 CONFIG_FILE="${REPO_ROOT}/config/backup.conf"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "❌ [ERROR] Configuration file not found: ${CONFIG_FILE}"
-    echo "👉 Please copy 'config/backup.conf.example' to 'config/backup.conf' and fill in your details."
     exit 1
 fi
-
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
+export TZ="${BACKUP_TZ}"
 
 # Pass the MySQL password through a private temporary options file instead of
 # the command line, where other users on the server could see it with `ps`.
@@ -43,21 +40,6 @@ _escaped_pass="${DB_PASS//\\/\\\\}"
 _escaped_pass="${_escaped_pass//\"/\\\"}"
 printf '[client]\npassword="%s"\n' "${_escaped_pass}" > "${MYSQL_CNF}"
 unset _escaped_pass
-
-# 3. Setup Defaults
-BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
-LOG_DIR="${LOG_DIR:-${REPO_ROOT}/logs}"
-LOG_FILE="${LOG_FILE:-${LOG_DIR}/backup.log}"
-BACKUP_TZ="${BACKUP_TZ:-Asia/Kolkata}"
-WEEKLY_BACKUP_DAY="${WEEKLY_BACKUP_DAY:-7}"            # 1=Monday ... 7=Sunday
-LOCAL_KEEP_HOURLY_HOURS="${LOCAL_KEEP_HOURLY_HOURS:-48}"
-LOCAL_KEEP_DAILY_DAYS="${LOCAL_KEEP_DAILY_DAYS:-7}"
-S3_ENABLED="${S3_ENABLED:-false}"
-S3_PREFIX="${S3_PREFIX:-snapshots}"
-AWS_PROFILE="${AWS_PROFILE:-}"
-
-# All dates, file names and log lines use India time, whatever the server's time zone is.
-export TZ="${BACKUP_TZ}"
 
 mkdir -p "${BACKUP_DIR}/latest" "${BACKUP_DIR}/snapshots/hourly" "${LOG_DIR}"
 
@@ -285,26 +267,14 @@ else
     log_info "Tier '${TIER}' is stored on EC2 only (S3 upload skipped)."
 fi
 
-# 11. Local retention: keep only hourly copies on EC2 (plus downloads/).
-#     hourly: LOCAL_KEEP_HOURLY_HOURS, downloads/old layout: LOCAL_KEEP_DAILY_DAYS.
-prune_local() {
-    local dir="$1"
-    local max_minutes="$2"
-    local old_file
-    while IFS= read -r old_file; do
-        [[ -z "${old_file}" ]] && continue
-        rm -f "${old_file}"
-        log_info "Pruned expired local snapshot: $(basename "${old_file}")"
-    done < <(find "${dir}" -maxdepth 1 -type f -name "mano_db_snapshot_*.tar.gz" -mmin +"${max_minutes}" -print)
-}
-
-log_info "Applying local retention (hourly ${LOCAL_KEEP_HOURLY_HOURS}h, downloads ${LOCAL_KEEP_DAILY_DAYS} days)..."
-prune_local "${BACKUP_DIR}/snapshots/hourly" $(( LOCAL_KEEP_HOURLY_HOURS * 60 ))
-# Daily/weekly copies that did not reach S3, and the older layout (directly under snapshots/).
-prune_local "${BACKUP_DIR}/snapshots" $(( LOCAL_KEEP_DAILY_DAYS * 24 * 60 ))
-# Snapshots downloaded from S3 for a restore also follow the fallback rule.
-if [[ -d "${BACKUP_DIR}/downloads" ]]; then
-    prune_local "${BACKUP_DIR}/downloads" $(( LOCAL_KEEP_DAILY_DAYS * 24 * 60 ))
+# 11. Retention cleanup (EC2 + S3) via delete.sh.
+#     Hourly runs only clean EC2 local files; daily/weekly runs clean both EC2 and S3.
+DELETE_ARGS=()
+if [[ ${#S3_TIERS[@]} -eq 0 ]]; then
+    DELETE_ARGS+=(--local-only)
+fi
+if ! bash "${SCRIPT_DIR}/delete.sh" ${DELETE_ARGS[@]+"${DELETE_ARGS[@]}"}; then
+    log_warn "Cleanup script (delete.sh) exited with an error."
 fi
 
 # 12. Completion Summary

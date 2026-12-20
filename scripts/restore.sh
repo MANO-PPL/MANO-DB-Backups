@@ -12,20 +12,17 @@ set -euo pipefail
 # Ensure non-interactive shells/cron find mysql and standard CLI tools
 export PATH="/usr/local/mysql/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
-# 1. Determine Repository Root
+# 1. Load Configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-# 2. Load Configuration
 CONFIG_FILE="${REPO_ROOT}/config/backup.conf"
 if [[ ! -f "${CONFIG_FILE}" ]]; then
     echo "❌ [ERROR] Configuration file not found: ${CONFIG_FILE}"
-    echo "👉 Please copy 'config/backup.conf.example' to 'config/backup.conf' and fill in your details."
     exit 1
 fi
-
 # shellcheck source=/dev/null
 source "${CONFIG_FILE}"
+export TZ="${BACKUP_TZ}"
 
 # Pass the MySQL password through a private temporary options file instead of
 # the command line, where other users on the server could see it with `ps`.
@@ -44,10 +41,7 @@ _escaped_pass="${_escaped_pass//\"/\\\"}"
 printf '[client]\npassword="%s"\n' "${_escaped_pass}" > "${MYSQL_CNF}"
 unset _escaped_pass
 
-BACKUP_DIR="${BACKUP_DIR:-${REPO_ROOT}/backups}"
-LOG_DIR="${LOG_DIR:-${REPO_ROOT}/logs}"
 RESTORE_LOG_FILE="${LOG_DIR}/restore.log"
-export TZ="${BACKUP_TZ:-Asia/Kolkata}"
 
 mkdir -p "${LOG_DIR}"
 

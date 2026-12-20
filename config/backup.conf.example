@@ -38,13 +38,13 @@ LOCAL_KEEP_DAILY_DAYS=7        # downloads from S3, and daily/weekly snapshots t
 
 # --- Amazon S3 Off-Site Storage ---
 # Daily & weekly snapshots go to s3://<S3_BUCKET>/<S3_PREFIX>/{daily,weekly}/
-# S3 retention (daily 7 days, weekly 30 days) is enforced by
-# the bucket's lifecycle rules in config/s3-lifecycle.json. If you change
-# S3_PREFIX, change the prefixes in that file too.
+# Expired S3 snapshots are pruned automatically by backup.sh (requires s3:DeleteObject).
 S3_ENABLED=true
 S3_BUCKET="mano-db-backups"
 S3_REGION="us-east-1"
 S3_PREFIX="snapshots"
+S3_KEEP_DAILY_DAYS=7
+S3_KEEP_WEEKLY_DAYS=30
 
 # Optional AWS CLI profile (leave empty to use default EC2 IAM role or ~/.aws/credentials)
 AWS_PROFILE=""
